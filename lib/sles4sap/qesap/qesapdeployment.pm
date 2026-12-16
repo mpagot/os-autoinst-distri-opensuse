@@ -1379,6 +1379,8 @@ cache lookup entirely. Forwarded to _qesap_get_paths(). When omitted,
 QESAP_INSTALL_VERSION is read and 'latest' is resolved through GitHub.
 
 =back
+
+Return the Ansible exit code, when it does not die.
 =cut
 
 sub qesap_ansible_cmd {
@@ -1411,6 +1413,7 @@ sub qesap_ansible_cmd {
     my $ret = _qesap_venv_cmd_exec(cmd => $ansible_cmd, timeout => $args{timeout}, venv => $paths{venv_dir});
 
     die "cmd: $ansible_cmd ret: $ret" if ($ret && !$args{failok});
+    return $ret;
 }
 
 =head3 qesap_ansible_script_output_file
@@ -1664,7 +1667,8 @@ sub _qesap_fetch_and_upload {
     # Remove the files of a previous collection
     script_run("rm -f $local_files");
     qesap_ansible_fetch_file(%args, root => 1, out_path => $out_path);
-    my @files = split(/\n/, script_output("ls $local_files 2>/dev/null", proceed_on_failure => 1));
+    # ls -1: one entry per line (plain ls prints several files space-separated)
+    my @files = split(/\n/, script_output("ls -1 $local_files 2>/dev/null", proceed_on_failure => 1));
     upload_logs($_, failok => 1) foreach @files;
     return @files;
 }
@@ -2027,7 +2031,8 @@ sub _qesap_cluster_log_cmds {
   This is about logs generated remotely on the HANA nodes of the inventory,
   each step runs on all of them in the same Ansible call.
   `crm report` collection is part of this function,
-  it is skipped if the setting HA_CLUSTER is 0 or false.
+  it is skipped if the HANA hosts have no cluster configuration,
+  see C<_qesap_cluster_configured>.
 
   Every host produces two tarballs, both created on the remote host and
   downloaded with Ansible, see C<_qesap_ansible_collect_logs>:
@@ -2042,7 +2047,6 @@ sub qesap_cluster_logs {
 
     # return != 0 means no inventory
     return if (script_run("test -e $inventory", 60));
-    my $ha_enabled = get_var('HA_CLUSTER', '1') !~ /false|0/i;
     record_info('Unreachable', 'Not all the HANA hosts are reachable, no cluster logs from them', result => 'fail')
       unless _qesap_host_is_reachable(provider => $provider, host => 'hana');
 
@@ -2056,17 +2060,57 @@ sub qesap_cluster_logs {
     _qesap_ansible_collect_logs(provider => $provider, host => 'hana',
         playbook => 'collect_hana_logs.yaml', bundle => 'hana_logs', logs => []);
 
-    # Upload crm report
-    qesap_upload_crm_report(host => 'hana', provider => $provider, failok => 1) if $ha_enabled;
+    qesap_upload_crm_report(host => 'hana', provider => $provider, failok => 1)
+      if (_qesap_cluster_configured(provider => $provider, host => 'hana'));
 
     # Collect logs in iscsi service node if there is.
-    qesap_save_y2logs(provider => $provider, host => 'iscsi[0]', failok => 1) if (script_run("grep -q 'iscsi' $inventory") == 0);
+    qesap_save_y2logs(provider => $provider, host => 'iscsi[0]', failok => 1)
+      if (script_run("grep -q 'iscsi' $inventory") == 0);
 
     if ($provider eq 'AZURE') {
         my @diagnostic_logs = qesap_az_diagnostic_log();
         push(@log_files, $_) foreach (@diagnostic_logs);
         qesap_upload_logs();
     }
+}
+
+=head3 _qesap_cluster_configured
+
+    _qesap_cluster_configured(provider => 'AZURE', host => 'hana');
+
+  Check on the hosts if they have a cluster configuration.
+  The check uses the hosts, not the job settings: a deployment can fail
+  before the cluster setup.
+
+  Ansible exit code of the check:
+    0: all the hosts have a cluster configuration.
+    2: one or more reachable hosts have no cluster configuration.
+    4: one or more hosts are unreachable. Ansible gives 4 also if a reachable
+       host has no cluster configuration, so the result is not certain.
+       Return 1: the reachable cluster nodes can have a report,
+       for example after a fence.
+    other values: an Ansible error, for example no host in the pattern.
+
+  Return 1 for exit code 0 or 4, 0 for all other exit codes.
+
+=over
+
+=item B<PROVIDER> - Cloud provider name, used to find the inventory
+
+=item B<HOST> - hosts to check, as an Ansible host pattern
+
+=back
+=cut
+
+sub _qesap_cluster_configured {
+    my (%args) = @_;
+    foreach (qw(provider host)) { croak "Missing mandatory $_ argument" unless $args{$_}; }
+    my $ret = qesap_ansible_cmd(cmd => 'test -e /etc/corosync/corosync.conf',
+        provider => $args{provider},
+        filter => "\"$args{host}\"",
+        host_keys_check => 1,
+        failok => 1);
+    return ($ret == 0 || $ret == 4) ? 1 : 0;
 }
 
 =head3 qesap_save_y2logs
