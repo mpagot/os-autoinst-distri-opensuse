@@ -1155,20 +1155,6 @@ subtest '[qesap_wait_for_ssh] timeout' => sub {
     ok($duration == -1, 'If fails it returns -1');
 };
 
-subtest '[_qesap_hana_hosts]' => sub {
-    my $qesap = Test::MockModule->new('sles4sap::qesap::qesapdeployment', no_auto => 1);
-    my $hosts = '';
-    $qesap->redefine(script_output => sub { return "all:\n  children:\n    hana:\n      hosts:\n$hosts  hosts: null\n"; });
-
-    dies_ok { sles4sap::qesap::qesapdeployment::_qesap_hana_hosts() } 'Die without inventory';
-    my %expected = (0 => [], 1 => ['hana[0]'], 2 => ['hana[0]', 'hana[1]']);
-    foreach my $count (sort keys %expected) {
-        $hosts = join('', map { "        vmhana0$_:\n          ansible_host: 1.2.3.$_\n" } 1 .. $count);
-        my @res = sles4sap::qesap::qesapdeployment::_qesap_hana_hosts(inventory => '/CRUSH');
-        is_deeply(\@res, $expected{$count}, "$count HANA hosts in the inventory");
-    }
-};
-
 subtest '[qesap_cluster_logs] log collection runs in the deployment venv' => sub {
     my $qesap = Test::MockModule->new('sles4sap::qesap::qesapdeployment', no_auto => 1);
     my @exec_calls;
@@ -1178,7 +1164,6 @@ subtest '[qesap_cluster_logs] log collection runs in the deployment venv' => sub
     # shows up in the assertions below instead of dying inside the real
     # _qesap_venv_cmd_exec().
     $qesap->redefine(qesap_get_inventory => sub { return '/BERMUDAS/TRIANGLE'; });
-    $qesap->redefine(_qesap_hana_hosts => sub { return ('hana[0]', 'hana[1]'); });
     $qesap->redefine(record_info => sub { note(join(' ', 'RECORD_INFO -->', @_)); });
     $qesap->redefine(script_run => sub { return 0; });
     $qesap->noop('_qesap_ansible_get_playbook');
@@ -1200,11 +1185,10 @@ subtest '[qesap_cluster_logs] log collection runs in the deployment venv' => sub
 
     my @collect_calls = grep { ($_->{cmd} // '') =~ /collect(_hana)?_logs\.yaml/ } @exec_calls;
     my @reach_calls = grep { ($_->{cmd} // '') =~ /-m ping/ } @exec_calls;
-    is_deeply([map { $_->{venv} } @collect_calls],
-        ['/root/exec_venv', '/root/exec_venv', '/root/exec_venv', '/root/exec_venv'],
+    is_deeply([map { $_->{venv} } @collect_calls], ['/root/exec_venv', '/root/exec_venv'],
         'log collection uses the venv next to the deployment folder');
-    is_deeply([map { $_->{venv} } @reach_calls], ['/root/exec_venv', '/root/exec_venv'],
-        'reachability checks use the venv next to the deployment folder');
+    is_deeply([map { $_->{venv} } @reach_calls], ['/root/exec_venv'],
+        'reachability check uses the venv next to the deployment folder');
 
     # Cache hit: the venv is the one baked into the cached release
     @exec_calls = ();
@@ -1215,11 +1199,11 @@ subtest '[qesap_cluster_logs] log collection runs in the deployment venv' => sub
 
     @collect_calls = grep { ($_->{cmd} // '') =~ /collect(_hana)?_logs\.yaml/ } @exec_calls;
     is_deeply([map { $_->{venv} } @collect_calls],
-        [map { '/root/qesap_cache/2.6.15/exec_venv' } 1 .. 4],
+        [map { '/root/qesap_cache/2.6.15/exec_venv' } 1 .. 2],
         'log collection uses the venv baked in the cache');
 };
 
-subtest '[qesap_cluster_logs] collects two tarballs per host' => sub {
+subtest '[qesap_cluster_logs] collects two tarballs from all the HANA hosts' => sub {
     my $qesap = Test::MockModule->new('sles4sap::qesap::qesapdeployment', no_auto => 1);
     my @exec_calls;
     my @fetch_calls;
@@ -1227,7 +1211,6 @@ subtest '[qesap_cluster_logs] collects two tarballs per host' => sub {
     my @crm_report_calls;
 
     $qesap->redefine(qesap_get_inventory => sub { return '/BERMUDAS/TRIANGLE'; });
-    $qesap->redefine(_qesap_hana_hosts => sub { return ('hana[0]', 'hana[1]'); });
     $qesap->redefine(script_run => sub { return 0; });
     $qesap->redefine(record_info => sub { note(join(' ', 'RECORD_INFO -->', @_)); });
     $qesap->noop('_qesap_ansible_get_playbook');
@@ -1239,7 +1222,7 @@ subtest '[qesap_cluster_logs] collects two tarballs per host' => sub {
             my (%args) = @_;
             push @fetch_calls, "$args{host} $args{file}";
             return; });
-    $qesap->redefine(script_output => sub { return $_[0] =~ s/^ls (\S+).*/$1/r =~ s/\*/vmhana/r; });
+    $qesap->redefine(script_output => sub { my $files = $_[0] =~ s/^ls (\S+).*/$1/r; return join("\n", map { $files =~ s/\*/vmhana0$_/r } 1 .. 2); });
     $qesap->redefine(upload_logs => sub { push @upload_calls, $_[0]; return; });
     $qesap->redefine(qesap_upload_crm_report => sub {
             my (%args) = @_;
@@ -1260,13 +1243,11 @@ subtest '[qesap_cluster_logs] collects two tarballs per host' => sub {
     note("\n  FETCH-->  " . join("\n  FETCH-->  ", @fetch_calls));
     note("\n  UPLOAD-->  " . join("\n  UPLOAD-->  ", @upload_calls));
 
-    is(scalar @cluster_playbooks, 2, 'one cluster log collection playbook run per host');
-    is(scalar @hana_playbooks, 2, 'one HANA log collection playbook run per host');
+    is(scalar @cluster_playbooks, 1, 'one cluster log collection playbook run for all the hosts');
+    is(scalar @hana_playbooks, 1, 'one HANA log collection playbook run for all the hosts');
     my $tarball = qr/\{\{ inventory_hostname \}\}/;
-    ok((any { /-l hana\[0\].*$tarball-qesap_logs\.tar\.gz/ } @cluster_playbooks), 'hana0 playbook call uses the expected host and tarball name');
-    ok((any { /-l hana\[1\].*$tarball-qesap_logs\.tar\.gz/ } @cluster_playbooks), 'hana1 playbook call uses the expected host and tarball name');
-    ok((any { /-l hana\[0\].*$tarball-hana_logs\.tar\.gz/ } @hana_playbooks), 'hana0 HANA playbook call uses the expected host and tarball name');
-    ok((any { /-l hana\[1\].*$tarball-hana_logs\.tar\.gz/ } @hana_playbooks), 'hana1 HANA playbook call uses the expected host and tarball name');
+    like($cluster_playbooks[0], qr/-l hana .*$tarball-qesap_logs\.tar\.gz/, 'playbook call uses the HANA group and the expected tarball name');
+    like($hana_playbooks[0], qr/-l hana .*$tarball-hana_logs\.tar\.gz/, 'HANA playbook call uses the HANA group and the expected tarball name');
 
     # The remote commands are JSON encoded in the ansible-playbook -e argument
     ok((any { /zypper\.log/ } @cluster_playbooks), 'zypper.log is collected');
@@ -1284,27 +1265,23 @@ subtest '[qesap_cluster_logs] collects two tarballs per host' => sub {
     ok(all { length($_) < 1000 } @hana_playbooks, 'HANA playbook calls stay short enough for the serial console');
 
     is_deeply(\@fetch_calls,
-        [map { ("$_ {{ inventory_hostname }}-qesap_logs.tar.gz", "$_ {{ inventory_hostname }}-hana_logs.tar.gz") } ('hana[0]', 'hana[1]')],
-        'both tarballs fetched once per host');
+        ['hana {{ inventory_hostname }}-qesap_logs.tar.gz', 'hana {{ inventory_hostname }}-hana_logs.tar.gz'],
+        'both tarballs fetched once from all the hosts');
     is_deeply(\@upload_calls,
-        [map { ('/tmp/ansible_script_output/vmhana-qesap_logs.tar.gz', '/tmp/ansible_script_output/vmhana-hana_logs.tar.gz') } 1 .. 2],
-        'both tarballs uploaded once per host');
-    is_deeply(\@crm_report_calls, ['hana[0]', 'hana[1]'], 'crm report collected once per host');
+        [map { my $bundle = $_; map { "/tmp/ansible_script_output/vmhana0$_-$bundle.tar.gz" } 1 .. 2 } ('qesap_logs', 'hana_logs')],
+        'both tarballs of each host uploaded');
+    is_deeply(\@crm_report_calls, ['hana'], 'crm report collected once from all the hosts');
 };
 
-subtest '[qesap_cluster_logs] skips collection when host unreachable' => sub {
+subtest '[qesap_cluster_logs] collection goes on when a host is unreachable' => sub {
     my $qesap = Test::MockModule->new('sles4sap::qesap::qesapdeployment', no_auto => 1);
     my $cluster_collected = 0;
     my $crm_report_called = 0;
 
-
     $qesap->redefine(qesap_get_inventory => sub { return '/BERMUDAS/TRIANGLE'; });
-    $qesap->redefine(_qesap_hana_hosts => sub { return ('hana[0]', 'hana[1]'); });
     $qesap->redefine(script_run => sub { return 0; });
-
     $qesap->redefine(record_info => sub { note(join(' ', 'RECORD_INFO -->', @_)); });
     $qesap->redefine(_qesap_venv_cmd_exec => sub { return 1; });
-
     $qesap->redefine(_qesap_ansible_collect_logs => sub { $cluster_collected = 1; return 'BOUBLE'; });
     $qesap->redefine(qesap_upload_crm_report => sub { $crm_report_called = 1; return 0; });
     $qesap->redefine(qesap_save_y2logs => sub { return 0; });
@@ -1313,8 +1290,8 @@ subtest '[qesap_cluster_logs] skips collection when host unreachable' => sub {
     qesap_cluster_logs();
     set_var('PUBLIC_CLOUD_PROVIDER', undef);
 
-    ok(!$cluster_collected, 'Log collection was not called for unreachable host');
-    ok(!$crm_report_called, 'CRM report was not called for unreachable host');
+    ok($cluster_collected, 'Log collection was called for the other hosts');
+    ok($crm_report_called, 'CRM report was called for the other hosts');
 };
 
 subtest '[qesap_cluster_logs] no crm report without a cluster' => sub {
@@ -1323,7 +1300,6 @@ subtest '[qesap_cluster_logs] no crm report without a cluster' => sub {
     my $crm_report_called = 0;
 
     $qesap->redefine(qesap_get_inventory => sub { return '/BERMUDAS/TRIANGLE'; });
-    $qesap->redefine(_qesap_hana_hosts => sub { return ('hana[0]', 'hana[1]'); });
     $qesap->redefine(script_run => sub { return 0; });
     $qesap->redefine(record_info => sub { note(join(' ', 'RECORD_INFO -->', @_)); });
     $qesap->redefine(_qesap_host_is_reachable => sub { return 1; });
@@ -1338,8 +1314,8 @@ subtest '[qesap_cluster_logs] no crm report without a cluster' => sub {
         set_var('HA_CLUSTER', $value);
         qesap_cluster_logs();
         is_deeply(\@collect_calls,
-            ['hana[0] qesap_logs', 'hana[0] hana_logs', 'hana[1] qesap_logs', 'hana[1] hana_logs'],
-            "HA_CLUSTER=$value both bundles are collected for each host");
+            ['hana qesap_logs', 'hana hana_logs'],
+            "HA_CLUSTER=$value both bundles are collected");
     }
     set_var('HA_CLUSTER', undef);
     set_var('PUBLIC_CLOUD_PROVIDER', undef);
@@ -1382,15 +1358,14 @@ subtest '[qesap_upload_crm_report]' => sub {
     my $qesap = Test::MockModule->new('sles4sap::qesap::qesapdeployment', no_auto => 1);
     my @calls;
     my %fetch;
-    my @files;
 
     $qesap->redefine(is_sle => sub { return 0; });
-    $qesap->redefine(record_info => sub { note(join(' ', 'RECORD_INFO -->', @_)); push @calls, $_[0]; });
+    $qesap->redefine(record_info => sub { note(join(' ', 'RECORD_INFO -->', @_)); });
     $qesap->redefine(qesap_ansible_cmd => sub {
             my (%args) = @_;
             push @calls, $args{cmd};
             return 0; });
-    $qesap->redefine(_qesap_fetch_and_upload => sub { %fetch = @_; return @files; });
+    $qesap->redefine(_qesap_fetch_and_upload => sub { %fetch = @_; return; });
 
     qesap_upload_crm_report(provider => 'SAND', host => 'SALT');
 
@@ -1400,12 +1375,6 @@ subtest '[qesap_upload_crm_report]' => sub {
     ok((any { /crm report.* $report$/ } @calls), 'crm report file has the inventory name of the host in it');
     is($fetch{host}, 'SALT', 'the report is fetched from the requested hosts');
     is($fetch{file}, '{{ inventory_hostname }}-crm_report.tar.bz2', 'crm report fetch file is properly formatted');
-    ok((any { /^crm report$/ } @calls), 'the miss is recorded when the fetch produced no file');
-
-    @calls = ();
-    @files = ('/SEA/vmhana01-crm_report.tar.bz2');
-    qesap_upload_crm_report(provider => 'SAND', host => 'SALT');
-    ok((none { /^crm report$/ } @calls), 'no miss recorded when the fetch produced a file');
 };
 
 subtest '[qesap_supportconfig_logs]' => sub {
@@ -1414,11 +1383,10 @@ subtest '[qesap_supportconfig_logs]' => sub {
     my @venvs;
 
     $qesap->redefine(qesap_get_inventory => sub { return '/CRUSH'; });
-    $qesap->redefine(_qesap_hana_hosts => sub { return ('hana[0]', 'hana[1]'); });
     $qesap->redefine(script_run => sub { push @calls, $_[0]; return 0; });
     $qesap->redefine(qesap_ansible_cmd => sub {
             my (%args) = @_;
-            push @calls, $args{cmd};
+            push @calls, "$args{filter} $args{cmd}";
             return 0; });
     $qesap->redefine(_qesap_fetch_and_upload => sub { my (%args) = @_; push @calls, $args{file}; return; });
     # needed within _qesap_host_is_reachable (private function)
@@ -1432,10 +1400,10 @@ subtest '[qesap_supportconfig_logs]' => sub {
     qesap_supportconfig_logs(provider => 'SAND');
 
     note("\n  C-->  " . join("\n  C-->  ", @calls));
-    ok((any { /.*supportconfig \-R.*/ } @calls), 'supportconfig is called');
+    ok((any { /^"hana" sudo supportconfig \-R/ } @calls), 'supportconfig is called on all the HANA hosts');
     ok((any { /supportconfig .* -B \{\{ inventory_hostname \}\}-supportconfig_log / } @calls), 'supportconfig log file has the inventory name of the host in it');
     ok((any { /^scc_\{\{ inventory_hostname \}\}-supportconfig_log\.txz$/ } @calls), 'supportconfig fetch file is properly formatted');
-    is_deeply(\@venvs, ['/root/exec_venv', '/root/exec_venv'], 'Reachability checks use the venv next to the default deployment folder');
+    is_deeply(\@venvs, ['/root/exec_venv'], 'Reachability check uses the venv next to the default deployment folder');
 };
 
 subtest '[qesap_save_y2logs]' => sub {
