@@ -2017,10 +2017,30 @@ sub _qesap_cluster_log_cmds {
     return @log_list;
 }
 
+=head3 _qesap_hana_hosts
+
+  Return the HANA hosts in the Ansible inventory,
+  for example ('hana[0]', 'hana[1]') for a 2-node deployment.
+
+=over
+
+=item B<INVENTORY> - path of the Ansible inventory
+
+=back
+=cut
+
+sub _qesap_hana_hosts {
+    my (%args) = @_;
+    croak "Missing mandatory argument 'inventory'" unless $args{inventory};
+    my $inventory = YAML::PP->new()->load_string(script_output("cat $args{inventory}"));
+    my $count = keys %{$inventory->{all}->{children}->{hana}->{hosts}};
+    return map { "hana[$_]" } 0 .. $count - 1;
+}
+
 =head3 qesap_cluster_logs
 
   Collect logs from a deployed cluster.
-  This is about logs generated remotely on the two HANA nodes,
+  This is about logs generated remotely on the HANA nodes of the inventory,
   `crm report` collection is part of this function,
   it is skipped if the setting HA_CLUSTER is 0 or false.
 
@@ -2038,7 +2058,7 @@ sub qesap_cluster_logs {
     # return != 0 means no inventory
     return if (script_run("test -e $inventory", 60));
     my $ha_enabled = get_var('HA_CLUSTER', '1') !~ /false|0/i;
-    foreach my $host ('hana[0]', 'hana[1]') {
+    foreach my $host (_qesap_hana_hosts(inventory => $inventory)) {
         unless (_qesap_host_is_reachable(provider => $provider, host => $host)) {
             record_info('Skip Collection', "$host unreachable, skipping cluster log collection", result => 'fail');
             next;
@@ -2197,7 +2217,7 @@ sub qesap_supportconfig_logs {
 
     # return != 0 means no inventory
     return if (script_run("test -e $args{inventory}", 60));
-    foreach my $host ('hana[0]', 'hana[1]') {
+    foreach my $host (_qesap_hana_hosts(inventory => $args{inventory})) {
         unless (_qesap_host_is_reachable(provider => $args{provider}, host => $host,
                 inventory => $args{inventory}, venv => $paths{venv_dir})) {
             record_info('Skip Collection', "$host unreachable, skipping supportconfig log collection", result => 'fail');

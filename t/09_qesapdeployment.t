@@ -1155,6 +1155,20 @@ subtest '[qesap_wait_for_ssh] timeout' => sub {
     ok($duration == -1, 'If fails it returns -1');
 };
 
+subtest '[_qesap_hana_hosts]' => sub {
+    my $qesap = Test::MockModule->new('sles4sap::qesap::qesapdeployment', no_auto => 1);
+    my $hosts = '';
+    $qesap->redefine(script_output => sub { return "all:\n  children:\n    hana:\n      hosts:\n$hosts  hosts: null\n"; });
+
+    dies_ok { sles4sap::qesap::qesapdeployment::_qesap_hana_hosts() } 'Die without inventory';
+    my %expected = (0 => [], 1 => ['hana[0]'], 2 => ['hana[0]', 'hana[1]']);
+    foreach my $count (sort keys %expected) {
+        $hosts = join('', map { "        vmhana0$_:\n          ansible_host: 1.2.3.$_\n" } 1 .. $count);
+        my @res = sles4sap::qesap::qesapdeployment::_qesap_hana_hosts(inventory => '/CRUSH');
+        is_deeply(\@res, $expected{$count}, "$count HANA hosts in the inventory");
+    }
+};
+
 subtest '[qesap_cluster_logs] log collection runs in the deployment venv' => sub {
     my $qesap = Test::MockModule->new('sles4sap::qesap::qesapdeployment', no_auto => 1);
     my @exec_calls;
@@ -1164,6 +1178,7 @@ subtest '[qesap_cluster_logs] log collection runs in the deployment venv' => sub
     # shows up in the assertions below instead of dying inside the real
     # _qesap_venv_cmd_exec().
     $qesap->redefine(qesap_get_inventory => sub { return '/BERMUDAS/TRIANGLE'; });
+    $qesap->redefine(_qesap_hana_hosts => sub { return ('hana[0]', 'hana[1]'); });
     $qesap->redefine(record_info => sub { note(join(' ', 'RECORD_INFO -->', @_)); });
     $qesap->redefine(script_run => sub { return 0; });
     $qesap->noop('_qesap_ansible_get_playbook');
@@ -1215,6 +1230,7 @@ subtest '[qesap_cluster_logs] collects two tarballs per host' => sub {
     my @crm_report_calls;
 
     $qesap->redefine(qesap_get_inventory => sub { return '/BERMUDAS/TRIANGLE'; });
+    $qesap->redefine(_qesap_hana_hosts => sub { return ('hana[0]', 'hana[1]'); });
     $qesap->redefine(script_run => sub { return 0; });
     $qesap->redefine(record_info => sub { note(join(' ', 'RECORD_INFO -->', @_)); });
     $qesap->noop('_qesap_ansible_get_playbook');
@@ -1285,6 +1301,7 @@ subtest '[qesap_cluster_logs] skips collection when host unreachable' => sub {
 
 
     $qesap->redefine(qesap_get_inventory => sub { return '/BERMUDAS/TRIANGLE'; });
+    $qesap->redefine(_qesap_hana_hosts => sub { return ('hana[0]', 'hana[1]'); });
     $qesap->redefine(script_run => sub { return 0; });
 
     $qesap->redefine(record_info => sub { note(join(' ', 'RECORD_INFO -->', @_)); });
@@ -1308,6 +1325,7 @@ subtest '[qesap_cluster_logs] no crm report without a cluster' => sub {
     my $crm_report_called = 0;
 
     $qesap->redefine(qesap_get_inventory => sub { return '/BERMUDAS/TRIANGLE'; });
+    $qesap->redefine(_qesap_hana_hosts => sub { return ('hana[0]', 'hana[1]'); });
     $qesap->redefine(script_run => sub { return 0; });
     $qesap->redefine(record_info => sub { note(join(' ', 'RECORD_INFO -->', @_)); });
     $qesap->redefine(_qesap_host_is_reachable => sub { return 1; });
@@ -1413,6 +1431,7 @@ subtest '[qesap_supportconfig_logs]' => sub {
     my $upload_log_called = 0;
 
     $qesap->redefine(qesap_get_inventory => sub { return '/CRUSH'; });
+    $qesap->redefine(_qesap_hana_hosts => sub { return ('hana[0]', 'hana[1]'); });
     $qesap->redefine(script_run => sub { push @calls, $_[0]; return 0; });
     $qesap->redefine(qesap_ansible_cmd => sub {
             my (%args) = @_;
